@@ -8,14 +8,16 @@ import {
 } from "./config.js?v=20261015-view-as-readonly-v1";
 
 const PAGE_SIZE = 9;
-const state = { page: 0, loading: false, done: false };
+const state = { page: 0, loading: false, done: false, editorialIds: [] };
 const postsGrid = document.getElementById("posts-grid");
 const featuredGrid = document.getElementById("featured-grid");
 const featuredSection = document.getElementById("featured-section");
+const editorialStatus = document.getElementById("editorial-status");
 const status = document.getElementById("media-status");
 const loadMore = document.getElementById("load-more");
 const search = document.getElementById("media-search");
 const category = document.getElementById("media-category");
+const categoryNav = document.getElementById("media-category-nav");
 
 MEDIA_CATEGORIES.forEach((name) => {
   const option = document.createElement("option");
@@ -27,22 +29,45 @@ MEDIA_CATEGORIES.forEach((name) => {
 const requestedCategory = new URLSearchParams(window.location.search).get("category");
 if (MEDIA_CATEGORIES.includes(requestedCategory)) category.value = requestedCategory;
 
-function card(post, featured = false) {
+categoryNav.innerHTML = [
+  ["", "Todo"],
+  ...MEDIA_CATEGORIES.map((name) => [name, name]),
+].map(([value, label]) => `
+  <a href="/media/${value ? `?category=${encodeURIComponent(value)}` : ""}"
+     data-media-category="${escapeHTML(value)}"
+     ${value === category.value ? 'aria-current="page"' : ""}>${escapeHTML(label)}</a>
+`).join("");
+
+function contentType(post) {
+  return post.content_type || post.type || "Artículo";
+}
+
+function card(post, variant = "standard") {
   const cover = post.cover_image
-    ? `<img src="${escapeHTML(post.cover_image)}" alt="" loading="lazy">`
-    : `<div class="media-card__placeholder" aria-hidden="true">HR</div>`;
+    ? `<a class="media-card__image" href="${postURL(post.slug)}" aria-label="Abrir ${escapeHTML(post.title)}"><img src="${escapeHTML(post.cover_image)}" alt="" loading="lazy"></a>`
+    : "";
+  const published = post.published_at || post.created_at;
+  const author = post.author_name || "Hidden Room";
+  const meta = `
+    <div class="media-card__meta">
+      <span class="media-card__category">${escapeHTML(post.category || "Media")}</span>
+      <span class="media-card__type">${escapeHTML(contentType(post))}</span>
+    </div>`;
+  const footer = `
+    <div class="media-card__footer">
+      <span>${escapeHTML(author)}</span>
+      ${published ? `<time datetime="${escapeHTML(published)}">${formatDate(published, { day: "2-digit", month: "short", year: "numeric" })}</time>` : ""}
+    </div>`;
 
   return `
-    <article class="media-card hr-media-card hr-hover-lift ${featured ? "media-card--featured" : ""}">
-      <a class="media-card__image" href="${postURL(post.slug)}">${cover}</a>
-      <div class="media-card__body hr-card-body hr-stack">
-        <div class="media-card__meta hr-cluster">
-          <span>${escapeHTML(post.category)}</span>
-          <time datetime="${escapeHTML(post.published_at || post.created_at)}">${formatDate(post.published_at || post.created_at)}</time>
-        </div>
+    <article class="media-card media-card--${escapeHTML(variant)}">
+      ${cover}
+      <div class="media-card__body">
+        ${meta}
         <h3><a href="${postURL(post.slug)}">${escapeHTML(post.title)}</a></h3>
-        <p>${escapeHTML(post.excerpt || "")}</p>
-        <a class="media-card__read hr-btn hr-btn-ghost hr-btn-sm" href="${postURL(post.slug)}">Leer artículo →</a>
+        ${post.excerpt ? `<p>${escapeHTML(post.excerpt)}</p>` : ""}
+        ${footer}
+        <a class="media-card__read" href="${postURL(post.slug)}">Abrir historia <span aria-hidden="true">↗</span></a>
       </div>
     </article>
   `;
@@ -59,22 +84,57 @@ function filteredQuery() {
   if (category.value) query = query.eq("category", category.value);
   const term = search.value.trim().replace(/[,%()]/g, " ");
   if (term) query = query.or(`title.ilike.%${term}%,excerpt.ilike.%${term}%`);
+  if (state.editorialIds.length) query = query.not("id", "in", `(${state.editorialIds.join(",")})`);
   return query;
 }
 
 async function loadFeatured() {
   const { data, error } = await supabase
     .from("media_posts")
-    .select("slug,title,excerpt,cover_image,category,published_at,created_at")
+    .select("id,slug,title,excerpt,cover_image,category,author_name,published_at,created_at,featured")
     .eq("status", "published")
-    .eq("featured", true)
     .lte("published_at", new Date().toISOString())
+    .order("featured", { ascending: false })
     .order("published_at", { ascending: false })
-    .limit(2);
+    .limit(3);
 
-  if (error || !data?.length) return;
-  featuredGrid.innerHTML = data.map((post) => card(post, true)).join("");
+  if (error) {
+    console.error("[Media] editorial selection:", error);
+    await loadStaticFallback();
+    return;
+  }
+  if (!data?.length) {
+    await loadStaticFallback();
+    return;
+  }
+  state.editorialIds = data.map((post) => post.id).filter(Boolean);
+  featuredGrid.innerHTML = data.map((post, index) => card(post, index === 0 ? "lead" : "secondary")).join("");
   featuredSection.hidden = false;
+}
+
+async function loadStaticFallback() {
+  try {
+    const response = await fetch("./articles/index.json", { headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    if (payload.schemaVersion !== 1 || !Array.isArray(payload.articles) || !payload.articles.length) return;
+
+    const posts = payload.articles.map((article) => ({
+      slug: article.slug,
+      title: article.title,
+      excerpt: article.excerpt,
+      category: article.category,
+      author_name: article.author,
+      published_at: article.publishedAt,
+      cover_image: article.coverImage,
+    }));
+    featuredGrid.innerHTML = posts.slice(0, 3).map((post, index) => card(post, index === 0 ? "lead" : "secondary")).join("");
+    featuredSection.hidden = false;
+    editorialStatus.hidden = true;
+    state.staticFallback = posts;
+  } catch (error) {
+    console.error("[Media] static editorial fallback:", error);
+  }
 }
 
 async function loadPosts(reset = false) {
@@ -82,7 +142,7 @@ async function loadPosts(reset = false) {
   if (reset) {
     state.page = 0;
     state.done = false;
-    postsGrid.innerHTML = '<div class="hr-skeleton-grid hr-skeleton-grid--media" aria-hidden="true">' + Array.from({ length: 3 }, () => '<article class="hr-skeleton-card"><div class="hr-skeleton-block hr-skeleton-block--media"></div><div class="hr-skeleton-line hr-skeleton-line--short"></div><div class="hr-skeleton-line"></div><div class="hr-skeleton-line hr-skeleton-line--medium"></div></article>').join("") + '</div>';
+    postsGrid.innerHTML = '<div class="media-loading" aria-hidden="true"><span></span><span></span><span></span></div>';
   }
   if (state.done) return;
 
@@ -98,18 +158,26 @@ async function loadPosts(reset = false) {
 
   if (error) {
     console.error("[Media] feed:", error);
-    status.textContent = "El archivo Media estará disponible al aplicar la migración de Supabase.";
+    postsGrid.querySelector(".media-loading")?.remove();
+    status.textContent = "El archivo Media no está disponible en este momento.";
     return;
   }
 
-  postsGrid.querySelector(".hr-skeleton-grid")?.remove();
-  postsGrid.insertAdjacentHTML("beforeend", (data || []).map((post) => card(post)).join(""));
+  postsGrid.querySelector(".media-loading")?.remove();
+  const fallbackTerm = search.value.trim().toLowerCase();
+  const fallbackPosts = (state.staticFallback || []).filter((post) => {
+    const matchesCategory = !category.value || post.category === category.value;
+    const haystack = `${post.title} ${post.excerpt}`.toLowerCase();
+    return matchesCategory && (!fallbackTerm || haystack.includes(fallbackTerm));
+  });
+  const posts = data?.length ? data : fallbackPosts;
+  postsGrid.insertAdjacentHTML("beforeend", posts.map((post) => card(post)).join(""));
   state.page += 1;
-  state.done = from + (data?.length || 0) >= (count || 0) || (data?.length || 0) < PAGE_SIZE;
+  state.done = state.staticFallback ? true : from + (data?.length || 0) >= (count || 0) || (data?.length || 0) < PAGE_SIZE;
 
   if (!postsGrid.children.length) {
     status.textContent = "No encontramos publicaciones con esos filtros.";
-    postsGrid.innerHTML = '<div class="hr-empty-state"><h2>Sin publicaciones</h2><p>Prueba otra búsqueda o categoría.</p></div>';
+    postsGrid.innerHTML = '<div class="media-empty"><h2>Sin publicaciones</h2><p>Prueba otra búsqueda o categoría.</p></div>';
   } else {
     status.textContent = `${count || postsGrid.children.length} publicaciones en el archivo.`;
   }
@@ -123,9 +191,27 @@ search.addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => loadPosts(true), 280);
 });
-category.addEventListener("change", () => loadPosts(true));
+function syncCategoryNav() {
+  categoryNav.querySelectorAll("[data-media-category]").forEach((link) => {
+    link.toggleAttribute("aria-current", link.dataset.mediaCategory === category.value);
+  });
+}
+
+category.addEventListener("change", () => {
+  syncCategoryNav();
+  loadPosts(true);
+});
+categoryNav.addEventListener("click", (event) => {
+  const link = event.target.closest("[data-media-category]");
+  if (!link) return;
+  event.preventDefault();
+  category.value = link.dataset.mediaCategory || "";
+  history.replaceState(null, "", link.href);
+  syncCategoryNav();
+  loadPosts(true);
+});
 loadMore.addEventListener("click", () => loadPosts());
 
-loadFeatured();
-loadPosts(true);
+loadFeatured().finally(() => loadPosts(true));
 revealMediaAdminLink();
+
